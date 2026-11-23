@@ -149,6 +149,13 @@ function getCosMxDziUrl(info) {
 
 const DEFAULT_SLIDE_ID = 'PreSCCT1_HE.ome';
 
+// PreSCCT1 experiment:
+ // The gene-expression polygons are already stored in H&E level-0 pixel space.
+ // When the CosMx and H&E original canvases have the same dimensions, place
+ // the CosMx DZI directly into that same H&E frame instead of re-applying
+ // transform_registered.json. This is intentionally easy to disable.
+ const USE_GENE_SPACE_COSMX_REGISTRATION = true;
+
 // ===========================================================================
 // STATE
 // ===========================================================================
@@ -1625,9 +1632,8 @@ async function loadSlide(slide) {
 
   updateRightBaseButton();
 
-  // Restore CosMx alignment and QC
+  // Restore any locally saved CosMx manual adjustment.
   _restoreCosMxAdjustment(JSON.parse(localStorage.getItem('cosmx_adj_' + slide.id) || '{}'));
-  _updateQCBadge(localStorage.getItem('qc_' + slide.id) || '');
 
   // setupSync는 createRightViewer의 open 콜백에서 호출됨
   statusText('Ready: ' + (slide.name || slide.id));
@@ -3118,6 +3124,51 @@ function applyCosMxTransform() {
   const cxW = Number(cxSize[0] || item.source?.width || 1);
   const cxH = Number(cxSize[1] || item.source?.height || 1);
   const proc = Number(payload?.detection?.processing_size || 1024);
+
+  // Gene-space registration experiment.
+  //
+  // cell_polygons.json is explicitly stored in H&E level-0 coordinates
+  // (gene_expression.coordinate_space === "he_level0_px").  For PreSCCT1,
+  // the manifest also reports identical original H&E and CosMx canvas sizes.
+  //
+  // In that case, use the H&E frame itself as the CosMx placement frame:
+  // no additional rotation, flip, scale or translation is applied here.
+  // This lets the CosMx raster be compared directly against the gene overlay
+  // that already appears well registered.
+  const geneSpace =
+    USE_GENE_SPACE_COSMX_REGISTRATION &&
+    S.current?.gene_expression?.coordinate_space === 'he_level0_px' &&
+    heW > 0 && heH > 0 && cxW > 0 && cxH > 0 &&
+    Math.abs(heW - cxW) < 1 &&
+    Math.abs(heH - cxH) < 1;
+
+  if (geneSpace) {
+    try {
+      item.setRotation(0, true);
+      item.setFlip(false);
+
+      // OSD x-units are normalized to the H&E width.
+      const W = cxW / heW;          // 1.0 for PreSCCT1
+      const H = cxH / heW;          // H&E aspect ratio
+      item.setWidth(W, true);
+      item.setPosition(new OpenSeadragon.Point(0, 0), true);
+
+      S.osdCosMx.viewport.fitBounds(
+        new OpenSeadragon.Rect(0, 0, 1, heH / heW),
+        true
+      );
+
+      console.log('[CosMx] gene-space registration applied:', {
+        slide: S.current?.id,
+        coordinateSpace: S.current?.gene_expression?.coordinate_space,
+        heW, heH, cxW, cxH, W, H,
+        transform_registered_bypassed: true
+      });
+    } catch (e) {
+      console.warn('[CosMx] gene-space registration failed:', e);
+    }
+    return;
+  }
 
   // Use current UI/manual values for rotation/flip/scale; they are initialized
   // from transform_registered.json by _loadCosMxTransformIntoControls().
@@ -5239,3 +5290,5 @@ function drawSelectedGeneDebugCell(ctx) {
   ctx.restore();
 }
 
+
+console.log('[CosMx] gene-space registration build: enabled');
