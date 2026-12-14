@@ -204,6 +204,8 @@ const S = {
   // H&E DZI coordinate metadata. External pathology GeoJSON is assumed to use
   // original level-0 H&E pixel coordinates; Annotorious uses DZI pixel coordinates.
   heDziDownsample: 1, heOriginalW: 0, heOriginalH: 0,
+  // Right viewer layers (both live in S.osdCosMx.world)
+  rightCosmxItem: null, rightHeItem: null, _rightNeedsFit: false,
 };
 const ZOOM = {
   he:    { scale:1, tx:0, ty:0, _drag:false, _sx:0, _sy:0, _moved:false },
@@ -244,7 +246,8 @@ const GE = {
   overlayRasterH: 0,
   geneNames: [],
   dropdownIndex: -1,
-  opacity: 0.58,
+  opacity: 0.60,
+  baseOpacity: 0.40,
   debug: false,
   debugFill: true,
   debugOutline: false,
@@ -1370,63 +1373,99 @@ async function ensureRightCosMxDzi() {
 }
 
 function createRightViewer(tileSource) {
-  if (!tileSource) return;
+  // Right viewer keeps BOTH layers loaded in one OSD world:
+  //   world item 0 = H&E   (identity, x=0, y=0, width=1)  — bottom
+  //   world item 1 = CosMx (transformed into the H&E frame) — top
+  // Always use S.rightCosmxItem / S.rightHeItem, never getItemAt(0).
+  // Switching Right: CosMx <-> H&E only changes opacity, so the viewport is
+  // never re-opened. Re-opening (viewer.open) resets to home and clears overlays.
+  const cosmxSrc = S.rightCosMxDzi || null;
+  const heSrc = S.rightHeDzi || getSlideDziUrl(S.current) || null;
+  const primary = cosmxSrc || heSrc || tileSource;
+  if (!primary) return;
+
   if (S.osdCosMx) {
     GE.overlayCanvas = null;
-  GE.staticOverlayCanvas = null;
-  GE.staticOverlayEl = null;
+    GE.staticOverlayCanvas = null;
+    GE.staticOverlayEl = null;
     GE.pathsByType = null;
     S.osdCosMx.destroy();
     S.osdCosMx = null;
   }
+  S.rightCosmxItem = null;
+  S.rightHeItem = null;
+  S._rightNeedsFit = true;
   S._syncHE = null; S._syncCosMx = null;
+
   S.osdCosMx = OpenSeadragon({
     id: 'viewerRight',
-    tileSources: tileSource,
+    tileSources: primary,
     showNavigationControl: false,
     maxZoomPixelRatio: 4,
     gestureSettingsMouse: { clickToZoom: false },
     animationTime: 0.4,
   });
-  // CosMx viewport가 실제로 열린 뒤에 transform 적용 + setupSync 등록
+
   S.osdCosMx.addOnceHandler('open', () => {
-    applyCosMxTransform();
+    const item0 = S.osdCosMx.world.getItemAt(0);
+    if (cosmxSrc) S.rightCosmxItem = item0;
+    else S.rightHeItem = item0;          // slide without CosMx: H&E only
+
+    applyCosMxTransform();               // places CosMx + one initial fitBounds
     installGeneOverlayIntoOSD();
     applyGeneExpressionBaseLayerMode();
 
-    // Hybrid mode:
-    // - pan/zoom uses the pre-rendered 6144px full-slide overlay
-    // - only after zooming finishes do we optionally redraw the current viewport sharply
     S.osdCosMx.addHandler('animation-finish', maybeRefreshGeneDeepZoom);
     S.osdCosMx.addHandler('resize', () => {
       if (GE._resizeViewportCanvas) GE._resizeViewportCanvas();
       maybeRefreshGeneDeepZoom();
     });
 
+    if (cosmxSrc && heSrc) _addRightHeLayer(heSrc);
+
     setupSync();
-    console.log('[createRightViewer] open complete → transform applied → OSD gene overlay installed → setupSync registered');
+    console.log('[createRightViewer] open complete', {
+      cosmxLayer: !!S.rightCosmxItem, heLayerPending: !!(cosmxSrc && heSrc), base: S.rightBase
+    });
   });
   S.osdCosMx.addHandler('canvas-click', onGeneDebugCanvasClick);
+}
+
+function _addRightHeLayer(heSrc) {
+  if (!S.osdCosMx || S.rightHeItem) return;
+  S.osdCosMx.addTiledImage({
+    tileSource: heSrc,
+    x: 0, y: 0, width: 1,               // H&E frame = OSD x-units normalised to H&E width
+    opacity: S.rightBase === 'he' ? 1 : 0, // opacity 0 + no preload = no tile requests
+    success: (ev) => {
+      S.rightHeItem = ev.item;
+      // H&E must sit underneath CosMx so Overlay mode can show H&E -> CosMx -> gene.
+      try { S.osdCosMx.world.setItemIndex(ev.item, 0); } catch (e) { console.warn(e); }
+      applyGeneExpressionBaseLayerMode();
+      console.log('[Right Base DEBUG] H&E layer added', {
+        items: S.osdCosMx.world.getItemCount(),
+        cosmxIndex: S.osdCosMx.world.getIndexOfItem(S.rightCosmxItem),
+        heIndex: S.osdCosMx.world.getIndexOfItem(S.rightHeItem),
+        heBounds: S.rightHeItem.getBounds(true)
+      });
+    },
+    error: (ev) => console.warn('[Right Base] H&E layer failed to load', ev)
+  });
 }
 
 async function toggleRightBase() {
   if (!S.current) return;
 
   const targetBase = S.rightBase === 'cosmx' ? 'he' : 'cosmx';
-  let targetTileSource = null;
 
   if (targetBase === 'cosmx') {
-    targetTileSource = await ensureRightCosMxDzi();
-    if (!targetTileSource) {
+    if (!(await ensureRightCosMxDzi())) {
       alert('No CosMx DZI available for this slide. Run tiling first.');
       return;
     }
-  } else {
-    targetTileSource = S.rightHeDzi || getSlideDziUrl(S.current);
-    if (!targetTileSource) {
-      alert('Original H&E DZI is not available for this slide.');
-      return;
-    }
+  } else if (!(S.rightHeDzi || getSlideDziUrl(S.current))) {
+    alert('Original H&E DZI is not available for this slide.');
+    return;
   }
 
   // If the right panel is hidden, show it before switching.
@@ -1442,42 +1481,52 @@ async function toggleRightBase() {
     }
   }
 
-  let oldCenter = null, oldZoom = null;
-  if (S.osdCosMx) {
-    try {
-      oldCenter = S.osdCosMx.viewport.getCenter();
-      oldZoom = S.osdCosMx.viewport.getZoom();
-    } catch(e) {}
-  }
-
-  statusText('Switching right viewer to ' + (targetBase === 'cosmx' ? 'CosMx' : 'H&E') + '...');
   S.rightBase = targetBase;
   updateRightBaseButton();
-  updateGeneOverlayVisibility();
 
   if (!S.osdCosMx) {
-    createRightViewer(targetTileSource);
-    setupSync();
-    applyCosMxTransform();
+    createRightViewer();
     statusText('Right viewer: ' + (S.rightBase === 'cosmx' ? 'CosMx' : 'H&E'));
     return;
   }
 
-  S.osdCosMx.addOnceHandler('open', () => {
-    try {
-      if (oldCenter && oldZoom) {
-        S.osdCosMx.viewport.panTo(oldCenter, true);
-        S.osdCosMx.viewport.zoomTo(oldZoom, null, true);
-      }
-    } catch(e) {
-      console.warn('Restore right viewport after switch failed:', e);
-    }
-    applyCosMxTransform();
-    setupSync();
-    statusText('Right viewer: ' + (S.rightBase === 'cosmx' ? 'CosMx' : 'H&E'));
-  });
+  // Layer missing (e.g. viewer opened before the CosMx URL was known): rebuild once.
+  if (targetBase === 'cosmx' && !S.rightCosmxItem) {
+    console.warn('[Right Base] CosMx layer missing — rebuilding right viewer');
+    createRightViewer();
+    return;
+  }
+  if (targetBase === 'he' && !S.rightHeItem) {
+    _addRightHeLayer(S.rightHeDzi || getSlideDziUrl(S.current));
+  }
 
-  S.osdCosMx.open(targetTileSource);
+  const vp = S.osdCosMx.viewport;
+  const before = vp.getBounds(true);
+
+  updateGeneOverlayVisibility();   // sets layer opacities + gene overlay visibility
+
+  // DEBUG: the switch must not move the viewport. Check on the next two frames.
+  requestAnimationFrame(() => requestAnimationFrame(() => {
+    if (!S.osdCosMx) return;
+    const after = S.osdCosMx.viewport.getBounds(true);
+    const d = Math.max(
+      Math.abs(after.x - before.x), Math.abs(after.y - before.y),
+      Math.abs(after.width - before.width), Math.abs(after.height - before.height)
+    );
+    const report = {
+      base: S.rightBase,
+      before: { x: +before.x.toFixed(5), y: +before.y.toFixed(5), w: +before.width.toFixed(5) },
+      after:  { x: +after.x.toFixed(5),  y: +after.y.toFixed(5),  w: +after.width.toFixed(5) },
+      maxDelta: d,
+      cosmxOpacity: S.rightCosmxItem ? S.rightCosmxItem.getOpacity() : null,
+      heOpacity: S.rightHeItem ? S.rightHeItem.getOpacity() : null,
+      geneOverlayAttached: !!(GE.staticOverlayEl && S.osdCosMx.getOverlayById(GE.staticOverlayEl))
+    };
+    if (d > 1e-9) console.warn('[Right Base DEBUG] viewport moved during switch!', report);
+    else console.log('[Right Base DEBUG] switch kept viewport', report);
+  }));
+
+  statusText('Right viewer: ' + (S.rightBase === 'cosmx' ? 'CosMx' : 'H&E'));
 }
 
 async function onSlideChange(id) {
@@ -1763,8 +1812,6 @@ function toggleCosMx() {
   if (S.cosmxVisible && !S.osdCosMx) {
     const ts = getRightTileSource();
     if (ts) createRightViewer(ts);
-    setupSync();
-    applyCosMxTransform();
   }
 }
 
@@ -1838,16 +1885,778 @@ function toggleDrawPolygon() {
 }
 
 
-// ── ADDED: Magic Wand annotation tool ──────────────────────────────────────
+// ── ADDED: Magic Wand (Photoshop-style: click + tolerance, Shift add / Alt subtract) ──────────────────────────────────────
+
+const MW = {
+  tolerance: 32,        // 0..255, per channel (Photoshop default 32)
+  sampleSize: 1,        // 1 = point, 3 = 3x3 average, 5 = 5x5 average
+  contiguous: true,
+  mode: 'new',          // new | add | subtract | intersect (used when no modifier key)
+  maxWorkDim: 1400,     // long edge of the analysis canvas (was 650)
+  simplifyEps: 1.0,     // Douglas-Peucker tolerance in work pixels
+  minIslandPx: 25,      // ignore specks smaller than this (work pixels)
+  clickSlopPx: 4,       // pointer movement above this is treated as a pan
+  history: [],          // selection states before Apply (for Ctrl+Z)
+  lastMeta: null,
+  lastReport: null,
+  debug: true
+};
+
+S.magicWandSelection = null; // MultiPolygon in level-0 H&E px: [[[x,y],...]] per polygon
+
+window.magicWandDebugReport = function () {
+  console.log('[MagicWand DEBUG] last report', MW.lastReport);
+  return MW.lastReport;
+};
+
+// ===========================================================================
+// Pointer handling: click = wand, drag = pan
+// ===========================================================================
+
+function attachMagicWandDragTracking() {
+  detachMagicWandDragTracking();
+  if (!S.osdHE) return;
+
+  const target = S.osdHE.container || document.getElementById('viewerLeft');
+  if (!target) return;
+
+  let downPos = null;
+  let downId = null;
+
+  const down = (ev) => {
+    if (!S.magicWandEnabled || ev.button !== 0) { downPos = null; return; }
+    const r = target.getBoundingClientRect();
+    downPos = { x: ev.clientX - r.left, y: ev.clientY - r.top };
+    downId = ev.pointerId;
+    // No preventDefault: a drag must still pan OpenSeadragon.
+  };
+
+  const up = (ev) => {
+    if (ev.type === 'pointercancel') { downPos = null; return; }
+    if (!S.magicWandEnabled || !downPos) return;
+    if (downId !== null && ev.pointerId !== downId) return;
+
+    const r = target.getBoundingClientRect();
+    const x = ev.clientX - r.left;
+    const y = ev.clientY - r.top;
+    const start = downPos;
+    downPos = null;
+
+    if (Math.hypot(x - start.x, y - start.y) > MW.clickSlopPx) return; // it was a pan
+    if (start.x < 0 || start.y < 0 || start.x > r.width || start.y > r.height) return;
+
+    runMagicWandAt(start.x, start.y, _mwOpFromEvent(ev));
+  };
+
+  target.addEventListener('pointerdown', down, true);
+  window.addEventListener('pointerup', up, true);
+  window.addEventListener('pointercancel', up, true);
+
+  // detachMagicWandDragTracking() in viewer.js removes these by reference.
+  S.magicWandPointerTarget = target;
+  S.magicWandPointerDownHandler = down;
+  S.magicWandPointerMoveHandler = null;
+  S.magicWandPointerUpHandler = up;
+}
+
+function _mwOpFromEvent(ev) {
+  if (ev.shiftKey && ev.altKey) return 'intersect';
+  if (ev.shiftKey) return 'add';
+  if (ev.altKey) return 'subtract';
+  return MW.mode;
+}
+
+// ===========================================================================
+// Core: one wand click
+// ===========================================================================
+
+async function runMagicWandAt(cssX, cssY, op) {
+  if (!S.osdHE || !S.anno || !S.current) return;
+  if (S.magicWandBusy) return;
+  S.magicWandBusy = true;
+  const t0 = performance.now();
+  const hint = document.getElementById('magicWandHint');
+
+  try {
+    const src =
+      S.osdHE?.drawer?.canvas ||
+      S.osdHE?.drawer?.context?.canvas ||
+      S.osdHE?.container?.querySelector('canvas');
+    if (!src || !src.width || !src.height) throw new Error('H&E canvas is not ready yet.');
+
+    const viewerEl = S.osdHE.container || document.getElementById('viewerLeft');
+    const vr = viewerEl.getBoundingClientRect();
+    if (!vr.width || !vr.height) throw new Error('H&E viewer size is unavailable.');
+
+    // --- work canvas ------------------------------------------------------
+    const srcW = src.width, srcH = src.height;
+    const workScale = Math.min(1, MW.maxWorkDim / Math.max(srcW, srcH));
+    const W = Math.max(1, Math.round(srcW * workScale));
+    const H = Math.max(1, Math.round(srcH * workScale));
+
+    const work = document.createElement('canvas');
+    work.width = W;
+    work.height = H;
+    const ctx = work.getContext('2d', { willReadFrequently: true });
+    ctx.drawImage(src, 0, 0, srcW, srcH, 0, 0, W, H);
+
+    let pix;
+    try {
+      pix = ctx.getImageData(0, 0, W, H).data;
+    } catch (e) {
+      throw new Error('Canvas pixels are not readable (cross-origin tiles?): ' + e.message);
+    }
+
+    // CSS px -> work px
+    const kx = (srcW / vr.width) * workScale;
+    const ky = (srcH / vr.height) * workScale;
+    const sx = Math.max(0, Math.min(W - 1, Math.floor(cssX * kx)));
+    const sy = Math.max(0, Math.min(H - 1, Math.floor(cssY * ky)));
+
+    // --- selection mask -----------------------------------------------------
+    const seedRGB = _mwSampleColor(pix, W, H, sx, sy, MW.sampleSize);
+    const mask = _mwSelectMask(pix, W, H, sx, sy, seedRGB, MW.tolerance, MW.contiguous);
+    let selectedPx = 0;
+    for (let i = 0; i < mask.length; i++) selectedPx += mask[i];
+
+    const holesFilled = _mwFillHoles(mask, W, H);
+    const touchesEdge = _mwTouchesEdge(mask, W, H);
+
+    // --- contours ---------------------------------------------------------
+    const comps = _mwTraceAllOuter(mask, W, H, MW.minIslandPx);
+
+    const newPolys = [];
+    let rawPts = 0, simpPts = 0;
+    for (const c of comps) {
+      rawPts += c.ring.length;
+      const simp = _mwSimplifyClosed(c.ring, MW.simplifyEps);
+      if (simp.length < 3) continue;
+
+      const ring = [];
+      for (const p of simp) {
+        const q = _magicWandCanvasToOriginal(p[0] / kx, p[1] / ky);
+        if (q) ring.push([q.x, q.y]);
+      }
+      if (ring.length < 3) continue;
+      ring.push([ring[0][0], ring[0][1]]); // closed ring for polygon-clipping
+      newPolys.push([ring]);
+      simpPts += ring.length - 1;
+    }
+
+    if (!newPolys.length) {
+      statusText('Magic Wand: no region found — raise Tolerance or click inside tissue');
+      if (hint) hint.textContent = 'Nothing selected. Raise Tolerance or click a different spot.';
+      return;
+    }
+
+    // --- boolean op with the existing selection ---------------------------
+    const before = S.magicWandSelection;
+    const after = _mwCombine(before, newPolys, op);
+    MW.history.push(before);
+    if (MW.history.length > 50) MW.history.shift();
+    S.magicWandSelection = after && after.length ? after : null;
+    S.magicWandSeed = _magicWandCanvasToOriginal(cssX, cssY);
+
+    MW.lastMeta = {
+      algorithm: 'photoshop_style_wand_v2',
+      tolerance: MW.tolerance,
+      wand_strength: null,
+      level_downsample: 0,
+      analysis_level: -1,
+      seed_x_level0: S.magicWandSeed ? S.magicWandSeed.x : 0,
+      seed_y_level0: S.magicWandSeed ? S.magicWandSeed.y : 0,
+      parameters: {
+        source: 'openseadragon_rendered_canvas',
+        tolerance_per_channel: MW.tolerance,
+        sample_size: MW.sampleSize,
+        contiguous: MW.contiguous,
+        holes_filled: true,
+        simplify_eps_work_px: MW.simplifyEps,
+        work_width: W,
+        work_height: H,
+        last_op: op
+      }
+    };
+
+    // --- debug checks -----------------------------------------------------
+    // Round trip: seed CSS -> level-0 -> CSS should return to the clicked spot.
+    let roundTripErr = null;
+    if (S.magicWandSeed) {
+      const back = _magicWandOriginalToCanvasPoint(S.magicWandSeed.x, S.magicWandSeed.y);
+      if (back) roundTripErr = Math.hypot(back.x - cssX, back.y - cssY);
+    }
+    const bbox = _mwBBox(S.magicWandSelection);
+    const holesInResult = (S.magicWandSelection || []).reduce((a, p) => a + Math.max(0, p.length - 1), 0);
+
+    MW.lastReport = {
+      op,
+      tolerance: MW.tolerance,
+      sampleSize: MW.sampleSize,
+      contiguous: MW.contiguous,
+      seedCss: [Number(cssX.toFixed(1)), Number(cssY.toFixed(1))],
+      seedWork: [sx, sy],
+      seedRGB: seedRGB.map(v => Math.round(v)),
+      work: [W, H],
+      srcCanvas: [srcW, srcH],
+      selectedPx,
+      holesFilledPx: holesFilled,
+      touchesViewportEdge: touchesEdge,
+      componentsKept: comps.length,
+      contourPtsRaw: rawPts,
+      contourPtsSimplified: simpPts,
+      polygonsInSelection: S.magicWandSelection ? S.magicWandSelection.length : 0,
+      holesInSelection: holesInResult,
+      selectionAreaLevel0Px: Math.round(_mwArea(S.magicWandSelection)),
+      bboxLevel0: bbox,
+      seedRoundTripErrPx: roundTripErr === null ? null : Number(roundTripErr.toFixed(3)),
+      heDziDownsample: S.heDziDownsample,
+      polygonClipping: !!window.polygonClipping,
+      ms: Math.round(performance.now() - t0)
+    };
+    if (MW.debug) console.log('[MagicWand DEBUG]', MW.lastReport);
+    if (roundTripErr !== null && roundTripErr > 1.5) {
+      console.warn('[MagicWand DEBUG] seed round-trip error > 1.5 px — coordinate mapping is off', roundTripErr);
+    }
+
+    renderMagicWandPreview();
+    _updateMagicWandActionButtons();
+
+    let msg = `Magic Wand (${op}): ${MW.lastReport.polygonsInSelection} region(s)`;
+    if (touchesEdge) msg += ' — touches viewer edge; zoom out or Shift+click to extend';
+    statusText(msg);
+    if (hint) {
+      hint.textContent = touchesEdge
+        ? 'Selection is cut off at the viewer edge. Zoom out, or pan and Shift+click to add.'
+        : 'Shift+click add · Alt+click subtract · Enter apply · Esc deselect.';
+    }
+  } catch (e) {
+    console.error('[MagicWand] failed:', e);
+    statusText('Magic Wand: ' + (e?.message || 'selection failed'));
+  } finally {
+    S.magicWandBusy = false;
+  }
+}
+
+// ===========================================================================
+// Pixel-level helpers
+// ===========================================================================
+
+function _mwSampleColor(pix, W, H, x, y, size) {
+  const r = Math.floor((Number(size) || 1) / 2);
+  let R = 0, G = 0, B = 0, n = 0;
+  for (let yy = Math.max(0, y - r); yy <= Math.min(H - 1, y + r); yy++) {
+    for (let xx = Math.max(0, x - r); xx <= Math.min(W - 1, x + r); xx++) {
+      const i = (yy * W + xx) * 4;
+      R += pix[i]; G += pix[i + 1]; B += pix[i + 2]; n++;
+    }
+  }
+  return [R / n, G / n, B / n];
+}
+
+// Photoshop rule: a pixel matches when every channel is within tolerance.
+function _mwSelectMask(pix, W, H, sx, sy, seed, tol, contiguous) {
+  const N = W * H;
+  const mask = new Uint8Array(N);
+  const r0 = seed[0], g0 = seed[1], b0 = seed[2];
+
+  const ok = (i) => {
+    const j = i * 4;
+    return pix[j + 3] > 0 &&                       // skip empty area outside the slide
+      Math.abs(pix[j] - r0) <= tol &&
+      Math.abs(pix[j + 1] - g0) <= tol &&
+      Math.abs(pix[j + 2] - b0) <= tol;
+  };
+
+  if (!contiguous) {
+    for (let i = 0; i < N; i++) if (ok(i)) mask[i] = 1;
+    return mask;
+  }
+
+  const q = new Int32Array(N);
+  let h = 0, t = 0;
+  const s = sy * W + sx;
+  mask[s] = 1; // clicked pixel is always selected
+  q[t++] = s;
+
+  while (h < t) {
+    const i = q[h++];
+    const x = i % W;
+    if (x > 0)      { const n = i - 1; if (!mask[n] && ok(n)) { mask[n] = 1; q[t++] = n; } }
+    if (x < W - 1)  { const n = i + 1; if (!mask[n] && ok(n)) { mask[n] = 1; q[t++] = n; } }
+    if (i >= W)     { const n = i - W; if (!mask[n] && ok(n)) { mask[n] = 1; q[t++] = n; } }
+    if (i < N - W)  { const n = i + W; if (!mask[n] && ok(n)) { mask[n] = 1; q[t++] = n; } }
+  }
+  return mask;
+}
+
+// Fill background pockets that cannot reach the border (4-connected background).
+// Annotorious polygons have no holes, so holes are filled before tracing.
+function _mwFillHoles(mask, W, H) {
+  const N = W * H;
+  const outside = new Uint8Array(N);
+  const q = new Int32Array(N);
+  let h = 0, t = 0;
+  const push = (i) => { if (!mask[i] && !outside[i]) { outside[i] = 1; q[t++] = i; } };
+
+  for (let x = 0; x < W; x++) { push(x); push((H - 1) * W + x); }
+  for (let y = 0; y < H; y++) { push(y * W); push(y * W + W - 1); }
+
+  while (h < t) {
+    const i = q[h++];
+    const x = i % W;
+    if (x > 0) push(i - 1);
+    if (x < W - 1) push(i + 1);
+    if (i >= W) push(i - W);
+    if (i < N - W) push(i + W);
+  }
+
+  let filled = 0;
+  for (let i = 0; i < N; i++) {
+    if (!mask[i] && !outside[i]) { mask[i] = 1; filled++; }
+  }
+  return filled;
+}
+
+function _mwTouchesEdge(mask, W, H) {
+  for (let x = 0; x < W; x++) if (mask[x] || mask[(H - 1) * W + x]) return true;
+  for (let y = 0; y < H; y++) if (mask[y * W] || mask[y * W + W - 1]) return true;
+  return false;
+}
+
+// 8-connected components, each traced along its outer boundary.
+function _mwTraceAllOuter(mask, W, H, minArea) {
+  const N = W * H;
+  const label = new Int32Array(N);
+  const q = new Int32Array(N);
+  const out = [];
+  let id = 0;
+
+  for (let i = 0; i < N; i++) {
+    if (!mask[i] || label[i]) continue;
+    id++;
+    let h = 0, t = 0, area = 0;
+    label[i] = id;
+    q[t++] = i;
+    while (h < t) {
+      const p = q[h++];
+      area++;
+      const x = p % W, y = (p - x) / W;
+      for (let dy = -1; dy <= 1; dy++) {
+        const yy = y + dy;
+        if (yy < 0 || yy >= H) continue;
+        for (let dx = -1; dx <= 1; dx++) {
+          if (!dx && !dy) continue;
+          const xx = x + dx;
+          if (xx < 0 || xx >= W) continue;
+          const n = yy * W + xx;
+          if (mask[n] && !label[n]) { label[n] = id; q[t++] = n; }
+        }
+      }
+    }
+    if (area < minArea) continue;
+    const ring = _mwMooreTrace(label, W, H, i, id, area);
+    if (ring.length >= 3) out.push({ ring, area });
+  }
+  return out;
+}
+
+// Clockwise neighbour order on screen (y down): E, SE, S, SW, W, NW, N, NE
+const MW_DIRS = [[1, 0], [1, 1], [0, 1], [-1, 1], [-1, 0], [-1, -1], [0, -1], [1, -1]];
+
+// Moore-neighbour tracing with Jacob's stopping criterion.
+// start must be the first pixel of the component in raster order.
+function _mwMooreTrace(label, W, H, start, id, area) {
+  const sx = start % W, sy = (start - sx) / W;
+  const inside = (x, y) => x >= 0 && y >= 0 && x < W && y < H && label[y * W + x] === id;
+
+  const ring = [[sx + 0.5, sy + 0.5]];
+  let cx = sx, cy = sy;
+  let b = 4;           // backtrack = West (nothing to the left of the first raster pixel)
+  let firstDir = -1;
+  const maxSteps = 4 * area + 16;
+
+  for (let step = 0; step < maxSteps; step++) {
+    let d = -1;
+    for (let k = 1; k <= 8; k++) {
+      const dd = (b + k) % 8;
+      if (inside(cx + MW_DIRS[dd][0], cy + MW_DIRS[dd][1])) { d = dd; break; }
+    }
+    if (d < 0) break; // isolated pixel
+
+    if (cx === sx && cy === sy) {
+      if (firstDir < 0) firstDir = d;
+      else if (d === firstDir) break;
+    }
+
+    cx += MW_DIRS[d][0];
+    cy += MW_DIRS[d][1];
+    b = (d % 2 === 0) ? (d + 6) % 8 : (d + 5) % 8;
+    ring.push([cx + 0.5, cy + 0.5]);
+  }
+
+  if (ring.length > 1) {
+    const a = ring[0], z = ring[ring.length - 1];
+    if (a[0] === z[0] && a[1] === z[1]) ring.pop();
+  }
+  return ring;
+}
+
+function _mwDP(pts, eps) {
+  const n = pts.length;
+  if (n <= 2) return pts.slice();
+  const keep = new Uint8Array(n);
+  keep[0] = keep[n - 1] = 1;
+  const stack = [[0, n - 1]];
+  const eps2 = eps * eps;
+
+  while (stack.length) {
+    const [a, b] = stack.pop();
+    const ax = pts[a][0], ay = pts[a][1];
+    const dx = pts[b][0] - ax, dy = pts[b][1] - ay;
+    const len2 = dx * dx + dy * dy;
+    let maxD = -1, idx = -1;
+    for (let i = a + 1; i < b; i++) {
+      const px = pts[i][0] - ax, py = pts[i][1] - ay;
+      let d2;
+      if (len2 === 0) d2 = px * px + py * py;
+      else { const c = px * dy - py * dx; d2 = (c * c) / len2; }
+      if (d2 > maxD) { maxD = d2; idx = i; }
+    }
+    if (idx >= 0 && maxD > eps2) {
+      keep[idx] = 1;
+      stack.push([a, idx], [idx, b]);
+    }
+  }
+  const out = [];
+  for (let i = 0; i < n; i++) if (keep[i]) out.push(pts[i]);
+  return out;
+}
+
+// Closed ring: split at the point farthest from ring[0], simplify both halves.
+function _mwSimplifyClosed(ring, eps) {
+  const n = ring.length;
+  if (n <= 4) return ring.slice();
+  let far = 0, fd = -1;
+  for (let i = 1; i < n; i++) {
+    const dx = ring[i][0] - ring[0][0], dy = ring[i][1] - ring[0][1];
+    const d = dx * dx + dy * dy;
+    if (d > fd) { fd = d; far = i; }
+  }
+  const a = _mwDP(ring.slice(0, far + 1), eps);
+  const b = _mwDP(ring.slice(far).concat([ring[0]]), eps);
+  return a.slice(0, -1).concat(b.slice(0, -1));
+}
+
+// ===========================================================================
+// Selection geometry (level-0 MultiPolygon)
+// ===========================================================================
+
+function _mwCombine(cur, add, op) {
+  const pc = window.polygonClipping;
+  const hasCur = Array.isArray(cur) && cur.length > 0;
+
+  if (!pc) {
+    console.warn('[MagicWand] polygon-clipping not loaded: only New/Add (no merge) available');
+    if (op === 'new' || !hasCur) return (op === 'new' || op === 'add') ? add : cur;
+    if (op === 'add') return cur.concat(add);
+    statusText('Subtract / Intersect need polygon-clipping (script not loaded)');
+    return cur;
+  }
+
+  try {
+    // union() on the new polygons alone also repairs self-touching contours.
+    const clean = pc.union(add);
+    if (op === 'new') return clean;
+    if (!hasCur) return op === 'add' ? clean : null;
+    if (op === 'add') return pc.union(cur, clean);
+    if (op === 'subtract') return pc.difference(cur, clean);
+    if (op === 'intersect') return pc.intersection(cur, clean);
+    return clean;
+  } catch (e) {
+    console.warn('[MagicWand] polygon-clipping failed; falling back', e);
+    if (op === 'new' || !hasCur) return add;
+    if (op === 'add') return cur.concat(add);
+    return cur;
+  }
+}
+
+function _mwRingArea(r) {
+  let a = 0;
+  for (let i = 0, j = r.length - 1; i < r.length; j = i++) a += (r[j][0] + r[i][0]) * (r[j][1] - r[i][1]);
+  return Math.abs(a / 2);
+}
+
+function _mwArea(mp) {
+  if (!mp) return 0;
+  let a = 0;
+  for (const poly of mp) {
+    poly.forEach((ring, k) => { a += (k === 0 ? 1 : -1) * _mwRingArea(ring); });
+  }
+  return a;
+}
+
+function _mwBBox(mp) {
+  if (!mp || !mp.length) return null;
+  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+  for (const poly of mp) for (const p of poly[0]) {
+    if (p[0] < x0) x0 = p[0]; if (p[0] > x1) x1 = p[0];
+    if (p[1] < y0) y0 = p[1]; if (p[1] > y1) y1 = p[1];
+  }
+  return [Math.round(x0), Math.round(y0), Math.round(x1), Math.round(y1)];
+}
+
+// ===========================================================================
+// Preview (marching ants), buttons, apply / cancel / undo
+// ===========================================================================
+
+function renderMagicWandPreview() {
+  const svg = document.getElementById('magicWandOverlay');
+  if (!svg) return;
+
+  const rect = svg.getBoundingClientRect();
+  const w = Math.max(1, rect.width || svg.clientWidth || 1);
+  const h = Math.max(1, rect.height || svg.clientHeight || 1);
+  svg.setAttribute('viewBox', `0 0 ${w} ${h}`);
+  svg.replaceChildren();
+
+  const sel = S.magicWandSelection;
+  if (!Array.isArray(sel) || !sel.length) return;
+
+  let d = '';
+  for (const poly of sel) {
+    for (const ring of poly) {
+      let first = true;
+      for (const p of ring) {
+        const q = _magicWandOriginalToCanvasPoint(p[0], p[1]);
+        if (!q || !Number.isFinite(q.x) || !Number.isFinite(q.y)) continue;
+        d += (first ? 'M' : 'L') + q.x.toFixed(1) + ' ' + q.y.toFixed(1);
+        first = false;
+      }
+      if (!first) d += 'Z';
+    }
+  }
+  if (!d) return;
+
+  const NS = 'http://www.w3.org/2000/svg';
+  const base = document.createElementNS(NS, 'path');
+  base.setAttribute('d', d);
+  base.setAttribute('class', 'mw-sel-base');
+  const ants = document.createElementNS(NS, 'path');
+  ants.setAttribute('d', d);
+  ants.setAttribute('class', 'mw-sel-ants');
+  svg.append(base, ants);
+}
 
 function _updateMagicWandActionButtons() {
-  const hasPreview = Array.isArray(S.magicWandPreviewPolygon) && S.magicWandPreviewPolygon.length >= 3;
+  const has = Array.isArray(S.magicWandSelection) && S.magicWandSelection.length > 0;
   const applyBtn = document.getElementById('btnApplyMagicWand');
   const cancelBtn = document.getElementById('btnCancelMagicWand');
-  if (applyBtn) applyBtn.disabled = !hasPreview;
-  if (cancelBtn) cancelBtn.disabled = !hasPreview;
+  if (applyBtn) applyBtn.disabled = !has;
+  if (cancelBtn) cancelBtn.disabled = !has;
+
+  const info = document.getElementById('magicWandInfo');
+  if (info) {
+    if (!has) info.textContent = 'No selection';
+    else {
+      const n = S.magicWandSelection.length;
+      const area = _mwArea(S.magicWandSelection);
+      info.textContent = `${n} region${n > 1 ? 's' : ''} · ${Math.round(area).toLocaleString()} px² (level-0)`;
+    }
+  }
   _updateMagicWandUndoButton();
 }
+
+// Kept for compatibility: viewer.js still calls this name.
+function _setMagicWandStrengthUI() { _updateMagicWandActionButtons(); }
+
+function clearMagicWandSelection() {
+  S.magicWandToken++;
+  S.magicWandSelection = null;
+  S.magicWandPreviewPolygon = null;
+  S.magicWandPreviewMeta = null;
+  S.magicWandSeed = null;
+  MW.history = [];
+  const svg = document.getElementById('magicWandOverlay');
+  if (svg) svg.replaceChildren();
+  _updateMagicWandActionButtons();
+}
+
+function cancelMagicWandSelection() {
+  clearMagicWandSelection();
+  const hint = document.getElementById('magicWandHint');
+  if (hint && S.magicWandEnabled) hint.textContent = 'Selection cleared. Click tissue to start again.';
+  statusText('Magic Wand selection cleared');
+}
+
+function undoMagicWandSelectionStep() {
+  if (!MW.history.length) return false;
+  S.magicWandSelection = MW.history.pop() || null;
+  renderMagicWandPreview();
+  _updateMagicWandActionButtons();
+  statusText('Magic Wand: selection step undone');
+  return true;
+}
+
+async function applyMagicWandSelection() {
+  const sel = S.magicWandSelection;
+  if (!S.anno || !Array.isArray(sel) || !sel.length) {
+    statusText('No Magic Wand selection to apply');
+    return;
+  }
+
+  const cls = normalizeAnnoClassName(_lassoSelectedClass() || S.drawLabel || 'tumor');
+  const meta = MW.lastMeta || {};
+  const ids = [];
+  let holesDropped = 0;
+
+  for (const poly of sel) {
+    if (poly.length > 1) holesDropped += poly.length - 1;
+    const ann = _magicWandAnnotationFromPolygon(poly[0], cls, meta);
+    if (!ann) continue;
+    try {
+      S.anno.addAnnotation(ann);
+      ids.push(ann.id);
+    } catch (e) {
+      console.warn('[MagicWand] addAnnotation failed:', e);
+    }
+  }
+
+  if (!ids.length) {
+    statusText('Magic Wand selection could not be converted to annotations');
+    return;
+  }
+
+  S.magicWandHistory.push({ ids, slideId: S.current?.id || '' });
+  refreshAnnotationCountAndSave();
+  clearMagicWandSelection();
+
+  if (holesDropped) {
+    console.warn(`[MagicWand] ${holesDropped} hole(s) dropped: Annotorious polygons store the outer ring only`);
+  }
+  console.log('[MagicWand DEBUG] applied', { cls, annotations: ids.length, holesDropped });
+
+  const hint = document.getElementById('magicWandHint');
+  if (hint) hint.textContent = 'Applied. Click tissue to start a new selection.';
+  statusText(`Magic Wand: added ${ids.length} ${cls} annotation${ids.length > 1 ? 's' : ''}` +
+    (holesDropped ? ` (${holesDropped} hole(s) dropped)` : ''));
+}
+
+function undoLastMagicWand() {
+  if (!S.anno || !S.magicWandHistory?.length) {
+    statusText('No Magic Wand annotation to undo');
+    _updateMagicWandUndoButton();
+    return;
+  }
+
+  while (S.magicWandHistory.length) {
+    const last = S.magicWandHistory.pop();
+    const ids = last.ids || (last.id ? [last.id] : []);
+    const existing = new Set((S.anno.getAnnotations() || []).map(a => a?.id));
+    const toRemove = ids.filter(id => existing.has(id));
+    if (!toRemove.length) continue; // stale entry
+
+    toRemove.forEach(id => { try { S.anno.removeAnnotation(id); } catch (e) { console.warn(e); } });
+    refreshAnnotationCountAndSave();
+    statusText(`Undid last Magic Wand apply (${toRemove.length} annotation${toRemove.length > 1 ? 's' : ''})`);
+    _updateMagicWandUndoButton();
+    return;
+  }
+  _updateMagicWandUndoButton();
+  statusText('No Magic Wand annotation to undo');
+}
+
+function setMagicWandMode(enabled) {
+  S.magicWandEnabled = !!enabled;
+  const btn = document.getElementById('btnMagicWand');
+  const hint = document.getElementById('magicWandHint');
+
+  if (enabled) {
+    setHEDrawingMode(false);
+    if (S.lassoEnabled) { try { toggleLassoMode(); } catch (e) {} }
+  } else {
+    clearMagicWandSelection();
+  }
+  try { S.osdHE?.setMouseNavEnabled(true); } catch (e) {}
+  if (S.osdHE?.gestureSettingsMouse) {
+    S.osdHE.gestureSettingsMouse.clickToZoom = false;
+    S.osdHE.gestureSettingsMouse.dragToPan = true;
+  }
+
+  const viewer = document.getElementById('viewerLeft');
+  if (viewer) viewer.style.cursor = enabled ? 'crosshair' : '';
+
+  if (btn) {
+    btn.classList.toggle('on', !!enabled);
+    btn.textContent = enabled ? 'Magic Wand: ON' : 'Magic Wand';
+  }
+  if (hint) {
+    hint.textContent = enabled
+      ? 'Click tissue to select. Shift+click add · Alt+click subtract · drag to pan.'
+      : 'Select a class, enable Magic Wand, then click inside the H&E region.';
+  }
+
+  _updateMagicWandActionButtons();
+  statusText(enabled ? 'Magic Wand enabled — click inside tissue' : 'Magic Wand disabled');
+}
+
+// ===========================================================================
+// Options UI + keyboard shortcuts
+// ===========================================================================
+
+function _mwBindOptions() {
+  const tol = document.getElementById('mwTolerance');
+  const tolNum = document.getElementById('mwToleranceNum');
+  const sample = document.getElementById('mwSampleSize');
+  const contig = document.getElementById('mwContiguous');
+  const modeRow = document.getElementById('mwModeRow');
+
+  const setTol = (v) => {
+    const n = Math.max(0, Math.min(255, Math.round(Number(v) || 0)));
+    MW.tolerance = n;
+    if (tol) tol.value = n;
+    if (tolNum) tolNum.value = n;
+  };
+  if (tol) tol.addEventListener('input', e => setTol(e.target.value));
+  if (tolNum) tolNum.addEventListener('change', e => setTol(e.target.value));
+  if (sample) sample.addEventListener('change', e => { MW.sampleSize = Number(e.target.value) || 1; });
+  if (contig) contig.addEventListener('change', e => { MW.contiguous = !!e.target.checked; });
+
+  if (modeRow) {
+    modeRow.querySelectorAll('button[data-mode]').forEach(b => {
+      b.addEventListener('click', () => {
+        MW.mode = b.dataset.mode;
+        modeRow.querySelectorAll('button[data-mode]').forEach(x => x.classList.toggle('active', x === b));
+      });
+    });
+  }
+  setTol(MW.tolerance);
+}
+
+document.addEventListener('keydown', (e) => {
+  if (!S.magicWandEnabled) return;
+  const tag = (e.target?.tagName || '').toLowerCase();
+  if (tag === 'input' || tag === 'textarea' || tag === 'select') return;
+
+  const mod = e.ctrlKey || e.metaKey;
+  const has = Array.isArray(S.magicWandSelection) && S.magicWandSelection.length > 0;
+
+  if (e.key === 'Enter' && has) { e.preventDefault(); applyMagicWandSelection(); }
+  else if (e.key === 'Escape' && has) { e.preventDefault(); cancelMagicWandSelection(); }
+  else if (mod && (e.key === 'd' || e.key === 'D')) { e.preventDefault(); cancelMagicWandSelection(); }
+  else if (mod && (e.key === 'z' || e.key === 'Z') && MW.history.length) {
+    e.preventDefault();
+    undoMagicWandSelectionStep();
+  }
+});
+
+if (document.readyState === 'loading') {
+  document.addEventListener('DOMContentLoaded', _mwBindOptions);
+} else {
+  _mwBindOptions();
+}
+
+console.log('[MagicWand] Photoshop-style wand ready; polygon-clipping:', !!window.polygonClipping);
+
 
 function _magicWandOriginalToCanvasPoint(xOriginal, yOriginal) {
   if (!S.osdHE) return null;
@@ -1864,92 +2673,6 @@ function _magicWandOriginalToCanvasPoint(xOriginal, yOriginal) {
   return { x: Number(px.x), y: Number(px.y) };
 }
 
-function _magicWandStrengthLabel(strength) {
-  const s = Math.max(0, Math.min(1, Number(strength) || 0));
-  if (s < 0.22) return 'Small';
-  if (s < 0.48) return 'Medium';
-  if (s < 0.75) return 'Large';
-  return 'Very Large';
-}
-
-function _setMagicWandStrengthUI(strength, dragging = false) {
-  const s = Math.max(0, Math.min(1, Number(strength) || 0));
-  const el = document.getElementById('magicWandStrength');
-  if (!el) return;
-  const pct = Math.round(s * 100);
-  el.textContent = dragging
-    ? `Selection strength: ${_magicWandStrengthLabel(s)} (${pct}%)`
-    : (S.magicWandSeed
-        ? `Selection strength: ${_magicWandStrengthLabel(s)} (${pct}%)`
-        : 'Selection strength: —');
-}
-
-function clearMagicWandSelection(resetSeed = true) {
-  S.magicWandToken++;
-  S.magicWandPreviewPolygon = null;
-  S.magicWandPreviewMeta = null;
-  S.magicWandDragging = false;
-  S.magicWandDragStartPx = null;
-  S.magicWandDragCurrentPx = null;
-  if (resetSeed) {
-    S.magicWandSeed = null;
-    S.magicWandStrength = 0.0;
-  }
-
-  const svg = document.getElementById('magicWandOverlay');
-  if (svg) svg.replaceChildren();
-
-  _setMagicWandStrengthUI(S.magicWandStrength, false);
-  _updateMagicWandActionButtons();
-}
-
-function renderMagicWandPreview() {
-  const svg = document.getElementById('magicWandOverlay');
-  if (!svg) return;
-
-  const rect = svg.getBoundingClientRect();
-  const w = Math.max(1, rect.width || svg.clientWidth || 1);
-  const h = Math.max(1, rect.height || svg.clientHeight || 1);
-  svg.setAttribute('viewBox', `0 0 ${w} ${h}`);
-  svg.replaceChildren();
-
-  const poly = S.magicWandPreviewPolygon;
-  if (Array.isArray(poly) && poly.length >= 3) {
-    const pts = [];
-    for (const p of poly) {
-      const q = _magicWandOriginalToCanvasPoint(p?.[0], p?.[1]);
-      if (q && Number.isFinite(q.x) && Number.isFinite(q.y)) {
-        pts.push(`${q.x.toFixed(2)},${q.y.toFixed(2)}`);
-      }
-    }
-    if (pts.length >= 3) {
-      const el = document.createElementNS('http://www.w3.org/2000/svg', 'polygon');
-      el.setAttribute('points', pts.join(' '));
-      svg.appendChild(el);
-    }
-  }
-
-  if (S.magicWandSeed) {
-    const seedPx = _magicWandOriginalToCanvasPoint(S.magicWandSeed.x, S.magicWandSeed.y);
-    if (seedPx) {
-      const c = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
-      c.setAttribute('cx', seedPx.x);
-      c.setAttribute('cy', seedPx.y);
-      c.setAttribute('r', '4.25');
-      svg.appendChild(c);
-    }
-  }
-
-  if (S.magicWandDragging && S.magicWandDragStartPx && S.magicWandDragCurrentPx) {
-    const line = document.createElementNS('http://www.w3.org/2000/svg', 'line');
-    line.setAttribute('x1', S.magicWandDragStartPx.x);
-    line.setAttribute('y1', S.magicWandDragStartPx.y);
-    line.setAttribute('x2', S.magicWandDragCurrentPx.x);
-    line.setAttribute('y2', S.magicWandDragCurrentPx.y);
-    svg.appendChild(line);
-  }
-}
-
 function _magicWandCanvasToOriginal(x, y) {
   if (!S.osdHE) return null;
   const tiledImage = S.osdHE.world?.getItemAt(0);
@@ -1962,13 +2685,6 @@ function _magicWandCanvasToOriginal(x, y) {
   const oy = Number(imgPt.y) * ds;
   if (!Number.isFinite(ox) || !Number.isFinite(oy)) return null;
   return { x: ox, y: oy };
-}
-
-function _magicWandStrengthFromDrag(dx, dy) {
-  // Screen-space drag distance controls selection breadth.
-  // ~180 px reaches maximum strength. Direction does not matter.
-  const d = Math.hypot(Number(dx) || 0, Number(dy) || 0);
-  return Math.max(0, Math.min(1, d / 180));
 }
 
 function detachMagicWandDragTracking() {
@@ -1991,139 +2707,6 @@ function detachMagicWandDragTracking() {
   S.magicWandActivePointerId = null;
 }
 
-function attachMagicWandDragTracking() {
-  detachMagicWandDragTracking();
-  if (!S.osdHE) return;
-
-  const target = S.osdHE.container || document.getElementById('viewerLeft');
-  if (!target) return;
-
-  const down = (ev) => {
-    if (!S.magicWandEnabled || !S.current || !S.anno || ev.button !== 0) return;
-    if (S.magicWandBusy) return;
-
-    const rect = target.getBoundingClientRect();
-    const x = ev.clientX - rect.left;
-    const y = ev.clientY - rect.top;
-    if (x < 0 || y < 0 || x > rect.width || y > rect.height) return;
-
-    const seed = _magicWandCanvasToOriginal(x, y);
-    if (!seed) return;
-
-    ev.preventDefault();
-    ev.stopPropagation();
-    S.magicWandActivePointerId = ev.pointerId;
-    try { S.osdHE.setMouseNavEnabled(false); } catch(e) {}
-
-    S.magicWandToken++;
-    S.magicWandSeed = seed;
-    S.magicWandPreviewPolygon = null;
-    S.magicWandPreviewMeta = null;
-    S.magicWandStrength = 0.0;
-    S.magicWandDragging = true;
-    S.magicWandDragStartPx = { x, y };
-    S.magicWandDragCurrentPx = { x, y };
-
-    _setMagicWandStrengthUI(0, true);
-    _updateMagicWandActionButtons();
-    renderMagicWandPreview();
-
-    const hint = document.getElementById('magicWandHint');
-    if (hint) hint.textContent = 'Drag farther to expand the selection range. Release to calculate the preview.';
-    statusText('Magic Wand — drag farther for a broader selection');
-  };
-
-  const move = (ev) => {
-    if (!S.magicWandEnabled || !S.magicWandDragging || !S.magicWandDragStartPx) return;
-    if (S.magicWandActivePointerId !== null && ev.pointerId !== S.magicWandActivePointerId) return;
-
-    const rect = target.getBoundingClientRect();
-    const x = ev.clientX - rect.left;
-    const y = ev.clientY - rect.top;
-
-    ev.preventDefault();
-    ev.stopPropagation();
-
-    S.magicWandDragCurrentPx = { x, y };
-    const dx = x - S.magicWandDragStartPx.x;
-    const dy = y - S.magicWandDragStartPx.y;
-    S.magicWandStrength = _magicWandStrengthFromDrag(dx, dy);
-
-    _setMagicWandStrengthUI(S.magicWandStrength, true);
-    renderMagicWandPreview();
-  };
-
-  const up = (ev) => {
-    if (!S.magicWandEnabled || !S.magicWandDragging) return;
-    if (S.magicWandActivePointerId !== null && ev?.pointerId != null && ev.pointerId !== S.magicWandActivePointerId) return;
-
-    ev?.preventDefault?.();
-    ev?.stopPropagation?.();
-
-    S.magicWandDragging = false;
-    S.magicWandActivePointerId = null;
-    try { S.osdHE.setMouseNavEnabled(true); } catch(e) {}
-
-    S.magicWandStrength = Math.max(0.18, Math.min(1, Number(S.magicWandStrength) || 0));
-    _setMagicWandStrengthUI(S.magicWandStrength, false);
-    renderMagicWandPreview();
-
-    const hint = document.getElementById('magicWandHint');
-    if (hint) hint.textContent = 'Calculating selection from drag strength…';
-
-    refreshMagicWandSelectionFromSeed();
-  };
-
-  target.addEventListener('pointerdown', down, true);
-  target.addEventListener('pointermove', move, true);
-  window.addEventListener('pointerup', up, true);
-  window.addEventListener('pointercancel', up, true);
-
-  S.magicWandPointerTarget = target;
-  S.magicWandPointerDownHandler = down;
-  S.magicWandPointerMoveHandler = move;
-  S.magicWandPointerUpHandler = up;
-}
-
-function setMagicWandMode(enabled) {
-  S.magicWandEnabled = !!enabled;
-  const btn = document.getElementById('btnMagicWand');
-  const hint = document.getElementById('magicWandHint');
-
-  if (enabled) {
-    setHEDrawingMode(false);
-    if (S.lassoEnabled) {
-      try { toggleLassoMode(); } catch(e) {}
-    }
-  } else {
-    clearMagicWandSelection(true);
-    try { S.osdHE?.setMouseNavEnabled(true); } catch(e) {}
-  }
-
-  if (S.osdHE?.gestureSettingsMouse) {
-    S.osdHE.gestureSettingsMouse.clickToZoom = false;
-    S.osdHE.gestureSettingsMouse.dragToPan = true;
-  }
-
-  const viewer = document.getElementById('viewerLeft');
-  if (viewer) viewer.style.cursor = enabled ? 'crosshair' : '';
-
-  if (btn) {
-    btn.classList.toggle('on', !!enabled);
-    btn.textContent = enabled ? 'Magic Wand: ON' : 'Magic Wand';
-  }
-
-  if (hint) {
-    hint.textContent = enabled
-      ? 'Press inside visible tissue and drag. Longer drag = broader contiguous color selection. Release to preview.'
-      : 'Select a class, enable Magic Wand, then press-drag inside the H&E region.';
-  }
-
-  _setMagicWandStrengthUI(0, false);
-  _updateMagicWandActionButtons();
-  statusText(enabled ? 'Magic Wand enabled — press and drag inside tissue' : 'Magic Wand disabled');
-}
-
 function toggleMagicWand() {
   if (!S.anno || !S.osdHE || !S.current) {
     statusText('Load a slide before using Magic Wand');
@@ -2131,298 +2714,6 @@ function toggleMagicWand() {
   }
   setMagicWandMode(!S.magicWandEnabled);
 }
-
-async function refreshMagicWandSelectionFromSeed() {
-  if (!S.magicWandEnabled || !S.osdHE || !S.current || !S.anno || !S.magicWandSeed) return;
-  if (S.magicWandBusy) return;
-
-  const token = ++S.magicWandToken;
-  const strength = Math.max(0.18, Math.min(1, Number(S.magicWandStrength) || 0));
-
-  try {
-    S.magicWandBusy = true;
-    statusText('Magic Wand selecting visible H&E region...');
-    const hint = document.getElementById('magicWandHint');
-    if (hint) hint.textContent = 'Calculating selection from the visible H&E image…';
-
-    // Frontend-only wand: use pixels already rendered by OpenSeadragon.
-    // No backend Magic Wand call and no original SVS/TIFF path are required.
-    const sourceCanvas =
-      S.osdHE?.drawer?.canvas ||
-      S.osdHE?.drawer?.context?.canvas ||
-      S.osdHE?.container?.querySelector('canvas');
-
-    if (!sourceCanvas || !sourceCanvas.width || !sourceCanvas.height) {
-      throw new Error('H&E viewer canvas is not available yet. Wait for the slide to finish loading.');
-    }
-
-    const viewerEl = S.osdHE.container || document.getElementById('viewerLeft');
-    const viewerRect = viewerEl.getBoundingClientRect();
-    if (!viewerRect.width || !viewerRect.height) {
-      throw new Error('H&E viewer size is unavailable.');
-    }
-
-    const seedCss = _magicWandOriginalToCanvasPoint(S.magicWandSeed.x, S.magicWandSeed.y);
-    if (!seedCss) throw new Error('Could not map the Magic Wand seed to the viewer.');
-
-    const maxWorkDim = 650;
-    const srcW = sourceCanvas.width;
-    const srcH = sourceCanvas.height;
-    const workScale = Math.min(1, maxWorkDim / Math.max(srcW, srcH));
-    const workW = Math.max(1, Math.round(srcW * workScale));
-    const workH = Math.max(1, Math.round(srcH * workScale));
-
-    const work = document.createElement('canvas');
-    work.width = workW;
-    work.height = workH;
-    const ctx = work.getContext('2d', { willReadFrequently: true });
-    if (!ctx) throw new Error('Could not create Magic Wand work canvas.');
-
-    ctx.drawImage(sourceCanvas, 0, 0, srcW, srcH, 0, 0, workW, workH);
-    const imageData = ctx.getImageData(0, 0, workW, workH);
-    const pix = imageData.data;
-
-    const cssToSourceX = srcW / viewerRect.width;
-    const cssToSourceY = srcH / viewerRect.height;
-    const sx = Math.max(0, Math.min(workW - 1, Math.round(seedCss.x * cssToSourceX * workScale)));
-    const sy = Math.max(0, Math.min(workH - 1, Math.round(seedCss.y * cssToSourceY * workScale)));
-
-    const seedIdx = (sy * workW + sx) * 4;
-    const sr = pix[seedIdx], sg = pix[seedIdx + 1], sb = pix[seedIdx + 2];
-
-    // Longer drag = wider RGB similarity and larger allowed growth radius.
-    const colorThreshold = 24 + 86 * strength;
-    const colorThreshold2 = colorThreshold * colorThreshold;
-    const maxRadiusCss = 45 + 315 * strength;
-
-    const maxRadiusWorkX = maxRadiusCss * cssToSourceX * workScale;
-    const maxRadiusWorkY = maxRadiusCss * cssToSourceY * workScale;
-    const invRx2 = 1 / Math.max(1, maxRadiusWorkX * maxRadiusWorkX);
-    const invRy2 = 1 / Math.max(1, maxRadiusWorkY * maxRadiusWorkY);
-
-    const total = workW * workH;
-    const visited = new Uint8Array(total);
-    const selected = new Uint8Array(total);
-    const qx = new Int32Array(total);
-    const qy = new Int32Array(total);
-    let head = 0, tail = 0;
-
-    qx[tail] = sx;
-    qy[tail] = sy;
-    tail++;
-    visited[sy * workW + sx] = 1;
-
-    let selectedCount = 0;
-    const maxPixels = Math.min(total, 260000);
-
-    while (head < tail && selectedCount < maxPixels) {
-      const x = qx[head];
-      const y = qy[head];
-      head++;
-
-      const ex = x - sx, ey = y - sy;
-      if ((ex * ex) * invRx2 + (ey * ey) * invRy2 > 1.0) continue;
-
-      const i = (y * workW + x) * 4;
-      const r = pix[i], g = pix[i + 1], b = pix[i + 2];
-      const dr = r - sr, dg = g - sg, db = b - sb;
-      if (dr * dr + dg * dg + db * db > colorThreshold2) continue;
-
-      const flat = y * workW + x;
-      if (selected[flat]) continue;
-      selected[flat] = 1;
-      selectedCount++;
-
-      if (x > 0) {
-        const n = flat - 1;
-        if (!visited[n]) { visited[n] = 1; qx[tail] = x - 1; qy[tail] = y; tail++; }
-      }
-      if (x + 1 < workW) {
-        const n = flat + 1;
-        if (!visited[n]) { visited[n] = 1; qx[tail] = x + 1; qy[tail] = y; tail++; }
-      }
-      if (y > 0) {
-        const n = flat - workW;
-        if (!visited[n]) { visited[n] = 1; qx[tail] = x; qy[tail] = y - 1; tail++; }
-      }
-      if (y + 1 < workH) {
-        const n = flat + workW;
-        if (!visited[n]) { visited[n] = 1; qx[tail] = x; qy[tail] = y + 1; tail++; }
-      }
-    }
-
-    if (token !== S.magicWandToken) return;
-
-    if (selectedCount < 18) {
-      clearMagicWandSelection(false);
-      if (hint) hint.textContent = 'Selection was too small. Start farther inside tissue or drag farther.';
-      statusText('Magic Wand selection was too small');
-      return;
-    }
-
-    const bins = 96;
-    const farthest = new Array(bins).fill(null);
-    const farthestD2 = new Float64Array(bins);
-
-    for (let y = 1; y < workH - 1; y++) {
-      for (let x = 1; x < workW - 1; x++) {
-        const flat = y * workW + x;
-        if (!selected[flat]) continue;
-
-        if (selected[flat - 1] && selected[flat + 1] &&
-            selected[flat - workW] && selected[flat + workW]) continue;
-
-        const dx = x - sx, dy = y - sy;
-        const d2 = dx * dx + dy * dy;
-        if (d2 < 1) continue;
-
-        let a = Math.atan2(dy, dx);
-        if (a < 0) a += Math.PI * 2;
-        let bin = Math.floor(a / (Math.PI * 2) * bins);
-        if (bin >= bins) bin = bins - 1;
-
-        if (d2 > farthestD2[bin]) {
-          farthestD2[bin] = d2;
-          farthest[bin] = { x, y };
-        }
-      }
-    }
-
-    let contour = farthest.filter(Boolean);
-    if (contour.length < 8) {
-      clearMagicWandSelection(false);
-      if (hint) hint.textContent = 'Could not form a stable boundary. Try a slightly longer drag.';
-      statusText('Magic Wand could not form a stable boundary');
-      return;
-    }
-
-    for (let i = 0; i < bins; i++) {
-      if (farthest[i]) continue;
-      let prev = null, next = null;
-
-      for (let d = 1; d < bins; d++) {
-        const pi = (i - d + bins) % bins;
-        if (farthest[pi]) { prev = farthest[pi]; break; }
-      }
-      for (let d = 1; d < bins; d++) {
-        const ni = (i + d) % bins;
-        if (farthest[ni]) { next = farthest[ni]; break; }
-      }
-
-      if (prev && next) {
-        farthest[i] = { x: (prev.x + next.x) / 2, y: (prev.y + next.y) / 2 };
-      } else {
-        farthest[i] = prev || next;
-      }
-    }
-
-    contour = farthest.filter(Boolean);
-
-    for (let pass = 0; pass < 2; pass++) {
-      contour = contour.map((p, i, arr) => {
-        const a = arr[(i - 1 + arr.length) % arr.length];
-        const b = arr[(i + 1) % arr.length];
-        return {
-          x: (a.x + 2 * p.x + b.x) / 4,
-          y: (a.y + 2 * p.y + b.y) / 4
-        };
-      });
-    }
-
-    const polyOriginal = [];
-    for (const p of contour) {
-      const sourceX = p.x / workScale;
-      const sourceY = p.y / workScale;
-      const cssX = sourceX / cssToSourceX;
-      const cssY = sourceY / cssToSourceY;
-      const q = _magicWandCanvasToOriginal(cssX, cssY);
-
-      if (q && Number.isFinite(q.x) && Number.isFinite(q.y)) {
-        polyOriginal.push([q.x, q.y]);
-      }
-    }
-
-    if (polyOriginal.length < 8) {
-      clearMagicWandSelection(false);
-      throw new Error('Magic Wand boundary conversion failed.');
-    }
-
-    S.magicWandPreviewPolygon = polyOriginal;
-    S.magicWandPreviewMeta = {
-      tolerance: colorThreshold,
-      wand_strength: strength,
-      level_downsample: 0,
-      analysis_level: -1,
-      seed_x_level0: Number(S.magicWandSeed.x),
-      seed_y_level0: Number(S.magicWandSeed.y),
-      algorithm: 'visible_viewport_rgb_flood_v1',
-      parameters: {
-        source: 'openseadragon_rendered_canvas',
-        color_threshold_rgb: Number(colorThreshold.toFixed(2)),
-        max_radius_css: Number(maxRadiusCss.toFixed(1)),
-        selected_pixels: selectedCount,
-        work_width: workW,
-        work_height: workH
-      }
-    };
-
-    renderMagicWandPreview();
-    _updateMagicWandActionButtons();
-
-    if (hint) hint.textContent = 'Selection ready. Apply it, or Cancel and drag shorter/farther to try again.';
-    statusText(`Magic Wand preview ready — ${selectedCount.toLocaleString()} sampled pixels`);
-
-  } catch (e) {
-    console.error('Magic Wand failed:', e);
-    clearMagicWandSelection(false);
-    const hint = document.getElementById('magicWandHint');
-    if (hint) hint.textContent = 'Magic Wand failed on the visible image. Try again after the slide finishes loading.';
-    statusText('Magic Wand: ' + (e?.message || 'selection failed'));
-  } finally {
-    if (token === S.magicWandToken) S.magicWandBusy = false;
-  }
-}
-
-async function applyMagicWandSelection() {
-  if (!S.anno || !S.magicWandPreviewPolygon || S.magicWandPreviewPolygon.length < 3) {
-    statusText('No Magic Wand preview to apply');
-    return;
-  }
-
-  const cls = normalizeAnnoClassName(_lassoSelectedClass() || S.drawLabel || 'tumor');
-  const meta = S.magicWandPreviewMeta || {};
-  const ann = _magicWandAnnotationFromPolygon(S.magicWandPreviewPolygon, cls, meta);
-  if (!ann) {
-    statusText('Magic Wand preview could not be converted to an annotation');
-    return;
-  }
-
-  try {
-    S.anno.addAnnotation(ann);
-    S.magicWandHistory.push({ id: ann.id, slideId: S.current?.id || '' });
-    updateAnnoCount(1);
-    clearMagicWandSelection(true);
-    _updateMagicWandUndoButton();
-
-    const hint = document.getElementById('magicWandHint');
-    if (hint) hint.textContent = 'Applied. Press-drag another tissue region to start a new Magic Wand selection.';
-    statusText('Magic Wand annotation added: ' + cls);
-  } catch (e) {
-    console.warn('Magic Wand apply failed:', e);
-    statusText('Could not apply Magic Wand selection');
-  }
-}
-
-function cancelMagicWandSelection() {
-  clearMagicWandSelection(true);
-  const hint = document.getElementById('magicWandHint');
-  if (hint && S.magicWandEnabled) {
-    hint.textContent = 'Selection cleared. Press-drag inside tissue to start again.';
-  }
-  statusText('Magic Wand selection cleared');
-}
-
-
 
 function _lassoSelectedClass() {
   return (typeof currentDrawLabel === 'string' && currentDrawLabel) ||
@@ -2684,47 +2975,6 @@ function _savePersistentAnnotationsOnly() {
 function _updateMagicWandUndoButton() {
   const btn = document.getElementById('btnUndoMagicWand');
   if (btn) btn.disabled = !(S.magicWandHistory && S.magicWandHistory.length);
-}
-
-function undoLastMagicWand() {
-  if (!S.anno || !S.magicWandHistory?.length) {
-    statusText('No Magic Wand annotation to undo');
-    _updateMagicWandUndoButton();
-    return;
-  }
-
-  while (S.magicWandHistory.length) {
-    const last = S.magicWandHistory.pop();
-    let exists = null;
-
-    try {
-      if (typeof S.anno.getAnnotationById === 'function') {
-        exists = S.anno.getAnnotationById(last.id);
-      } else {
-        exists = (S.anno.getAnnotations() || []).find(a => a?.id === last.id);
-      }
-    } catch (e) {
-      exists = (S.anno.getAnnotations() || []).find(a => a?.id === last.id);
-    }
-
-    if (!exists) continue; // stale history entry: skip silently
-
-    try {
-      S.anno.removeAnnotation(last.id);
-      updateAnnoCount(-1);
-      _savePersistentAnnotationsOnly();
-      statusText('Undid last Magic Wand annotation');
-    } catch(e) {
-      console.warn('Undo Magic Wand failed:', e);
-      statusText('Could not undo Magic Wand annotation');
-    }
-
-    _updateMagicWandUndoButton();
-    return;
-  }
-
-  _updateMagicWandUndoButton();
-  statusText('No Magic Wand annotation to undo');
 }
 
 function _magicWandAnnotationFromPolygon(polyOriginal, cls, meta = {}) {
@@ -3101,17 +3351,14 @@ function applyCosMxTransform() {
   }
 
   if (!S.osdCosMx || !S.osdCosMx.world) return;
-  const item = S.osdCosMx.world.getItemAt(0);
+  // Only the CosMx layer is transformed; the H&E layer stays at identity.
+  const item = S.rightCosmxItem;
   if (!item) return;
 
-  // When the right panel is switched to H&E, keep it untransformed.
-  if (S.rightBase === 'he') {
-    try {
-      item.setRotation(0, true);
-      item.setFlip(false);
-    } catch(e) {}
-    return;
-  }
+  // Fit the whole slide only the first time the right viewer opens.
+  // Later transform edits (rotation / flip / scale sliders) keep the user's zoom.
+  const doFit = !!S._rightNeedsFit;
+  S._rightNeedsFit = false;
 
   const payload = S.cosmxTransformPayload || {};
   const tfObj = _getCosMxTransformObject(payload) || {};
@@ -3153,7 +3400,7 @@ function applyCosMxTransform() {
       item.setWidth(W, true);
       item.setPosition(new OpenSeadragon.Point(0, 0), true);
 
-      S.osdCosMx.viewport.fitBounds(
+      if (doFit) S.osdCosMx.viewport.fitBounds(
         new OpenSeadragon.Rect(0, 0, 1, heH / heW),
         true
       );
@@ -3221,7 +3468,7 @@ function applyCosMxTransform() {
 
       // Show the full H&E coordinate frame on the right panel so the transformed
       // CosMx layout matches the left slide overview.
-      S.osdCosMx.viewport.fitBounds(new OpenSeadragon.Rect(0, 0, 1, heH / heW), true);
+      if (doFit) S.osdCosMx.viewport.fitBounds(new OpenSeadragon.Rect(0, 0, 1, heH / heW), true);
     } catch(e) {
       console.warn('[CosMx] transform placement failed:', e);
     }
@@ -4133,16 +4380,23 @@ function setGeneStatus(msg, isError=false) {
 function updateGeneOverlayControls() {
   const cellBtn = document.getElementById('geneModeCellType');
   const geneBtn = document.getElementById('geneModeExpression');
+  const overlayBtn = document.getElementById('geneModeOverlay');
   const search = document.getElementById('geneSearch');
   const arrow = document.getElementById('genePickerArrow');
+  const blendControls = document.getElementById('geneBlendControls');
   const hasData = !!(GE.polygons && GE.expression);
-  const geneEnabled = hasData && GE.mode === 'gene';
+  const geneEnabled = hasData && (GE.mode === 'gene' || GE.mode === 'overlay');
 
   if (cellBtn) cellBtn.classList.toggle('active', GE.mode === 'cell-type');
   if (geneBtn) {
     geneBtn.classList.toggle('active', GE.mode === 'gene');
     geneBtn.disabled = !hasData;
   }
+  if (overlayBtn) {
+    overlayBtn.classList.toggle('active', GE.mode === 'overlay');
+    overlayBtn.disabled = !hasData;
+  }
+  if (blendControls) blendControls.style.display = GE.mode === 'overlay' ? 'block' : 'none';
   if (search) search.disabled = !geneEnabled;
   if (arrow) arrow.disabled = !geneEnabled;
   if (!geneEnabled) closeGeneDropdown();
@@ -4151,32 +4405,71 @@ function updateGeneOverlayControls() {
 }
 
 function applyGeneExpressionBaseLayerMode() {
-  const geneOnly =
-    GE.mode === 'gene' &&
-    S.rightBase === 'cosmx' &&
-    !!S.cosmxVisible;
+  // Right-panel layers (bottom -> top): H&E, CosMx, gene heat map (DOM overlay).
+  //   Right: H&E : H&E only
+  //   Cell Type  : CosMx only
+  //   Gene       : gene heat map on white
+  //   Overlay    : H&E + semi-transparent gene heat map (GE.opacity, adjustable)
+  const onCosmxBase = S.rightBase === 'cosmx' && !!S.cosmxVisible;
+  const showHE   = S.rightBase === 'he';
+  const geneOnly = onCosmxBase && GE.mode === 'gene';
+  const blended  = onCosmxBase && GE.mode === 'overlay';
 
   const viewerEl = document.getElementById('viewerRight');
   const osdContainer = viewerEl?.querySelector('.openseadragon-container');
-  const item = S.osdCosMx?.world?.getItemAt(0);
+  const item = S.rightCosmxItem;
+  const heItem = S.rightHeItem;
 
-  // Gene Expression mode should display only the expression heat map.
-  // The underlying CosMx cell-type colors are therefore hidden and the
-  // viewer background is made white. Cell Type mode restores the image.
+  const heOpacity = (showHE || blended) ? 1 : 0;
+  let cosmxOpacity = 1;
+  if (showHE && heItem) cosmxOpacity = 0;
+  else if (geneOnly || blended) cosmxOpacity = 0;
+
+  if (heItem && heItem !== item) {
+    try { heItem.setOpacity(heOpacity); } catch (e) {}
+  }
   if (item) {
-    try { item.setOpacity(geneOnly ? 0 : 1); } catch (e) {
-      console.warn('[Gene Expression] unable to change CosMx base opacity:', e);
+    try {
+      item.setOpacity(cosmxOpacity);
+      item.setCompositeOperation(null);
+    } catch (e) {
+      console.warn('[Gene Expression] unable to change CosMx layer:', e);
     }
   }
 
-  if (viewerEl) viewerEl.style.background = geneOnly ? '#ffffff' : '';
-  if (osdContainer) osdContainer.style.background = geneOnly ? '#ffffff' : '';
+  _applyGeneCanvasOpacity();
+
+  const whiteBackground = geneOnly;
+  if (viewerEl) viewerEl.style.background = whiteBackground ? '#ffffff' : '';
+  if (osdContainer) osdContainer.style.background = whiteBackground ? '#ffffff' : '';
+
+  const key = `${S.rightBase}|${GE.mode}`;
+  if (GE.debug || GE._layerDebugKey !== key) {
+    GE._layerDebugKey = key;
+    console.log('[Right Layers DEBUG]', {
+      base: S.rightBase, mode: GE.mode,
+      heOpacity: heItem ? heItem.getOpacity() : 'no H&E layer',
+      cosmxOpacity: item ? item.getOpacity() : 'no CosMx layer',
+      geneCanvasOpacity: GE.staticOverlayCanvas ? GE.staticOverlayCanvas.style.opacity : null,
+      heIndex: heItem && S.osdCosMx ? S.osdCosMx.world.getIndexOfItem(heItem) : null,
+      cosmxIndex: item && S.osdCosMx ? S.osdCosMx.world.getIndexOfItem(item) : null
+    });
+  }
+}
+
+// Gene heat map is rasterised once at full alpha; its transparency is pure CSS,
+// so moving the slider is instant and never re-rasterises ~100k cell polygons.
+function _applyGeneCanvasOpacity() {
+  const c = GE.staticOverlayCanvas;
+  if (!c) return;
+  c.style.opacity = String(Math.max(0, Math.min(1, GE.opacity)));
+  c.style.mixBlendMode = 'normal';
 }
 
 function updateGeneOverlayVisibility() {
   applyGeneExpressionBaseLayerMode();
 
-  const show = GE.mode === 'gene' &&
+  const show = (GE.mode === 'gene' || GE.mode === 'overlay') &&
                !!GE.polygons &&
                !!GE.expression &&
                S.rightBase === 'cosmx' &&
@@ -4310,7 +4603,7 @@ function buildGeneStaticOverlay() {
     let lastFill = null;
 
     ctx.save();
-    ctx.globalAlpha = Math.max(0, Math.min(1, GE.opacity ?? 1));
+    ctx.globalAlpha = 1; // opacity handled by _applyGeneCanvasOpacity()
 
     for (let i = start; i < end; i++) {
       const cell = cells[i];
@@ -4448,10 +4741,11 @@ function installGeneStaticOverlayIntoOSD() {
   });
 
   GE.staticOverlayEl = canvas;
+  applyGeneExpressionBaseLayerMode();
 }
 
 function refreshGeneStaticOverlay() {
-  if (GE.mode !== 'gene') return;
+  if (GE.mode !== 'gene' && GE.mode !== 'overlay') return;
   installGeneStaticOverlayIntoOSD();
   updateGeneOverlayVisibility();
 }
@@ -4460,7 +4754,7 @@ function maybeRefreshGeneDeepZoom() {
   if (GE.overlayCanvas) GE.overlayCanvas.style.visibility = 'hidden';
   if (GE.staticOverlayCanvas) {
     GE.staticOverlayCanvas.style.visibility =
-      (GE.mode === 'gene') ? 'visible' : 'hidden';
+      (GE.mode === 'gene' || GE.mode === 'overlay') ? 'visible' : 'hidden';
   }
 }
 
@@ -4541,7 +4835,7 @@ function _geneVisibleCellIndices(x0, y0, x1, y1) {
 
 function _geneViewportLevel0Bounds() {
   const viewer = S.osdCosMx;
-  const item = viewer?.world?.getItemAt(0);
+  const item = S.rightCosmxItem || viewer?.world?.getItemAt(0);
   if (!viewer || !item || !S.heOriginalW || !S.heOriginalH) return null;
 
   const vb = viewer.viewport.getBounds(true);
@@ -4623,7 +4917,7 @@ function _geneTypeColors() {
     }
     // Reuse the existing blue-white-red color mapping used by the original
     // gene-expression renderer. updateGeneScale() sets GE.low/mid/high.
-    colors[i] = geneValueColor(v);
+    colors[i] = geneValueColor(v, 1); // opacity is applied once, via CSS on the canvas
   }
   return colors;
 }
@@ -4631,7 +4925,7 @@ function _geneTypeColors() {
 function drawGeneOverlayViewport() {
   const canvas = GE.overlayCanvas;
   const viewer = S.osdCosMx;
-  if (!canvas || !viewer || !GE.polygons || GE.mode !== 'gene') return;
+  if (!canvas || !viewer || !GE.polygons || (GE.mode !== 'gene' && GE.mode !== 'overlay')) return;
 
   if (GE._resizeViewportCanvas) GE._resizeViewportCanvas();
 
@@ -4672,7 +4966,7 @@ function drawGeneOverlayViewport() {
   }
 
   // Convert H&E original pixels through the transformed CosMx TiledImage.
-  const item = viewer.world?.getItemAt(0);
+  const item = S.rightCosmxItem || viewer.world?.getItemAt(0);
   if (!item) return;
 
   for (const idx of visible) {
@@ -4866,12 +5160,16 @@ async function loadGeneExpressionForSlide(slide) {
 }
 
 function setGeneOverlayMode(mode) {
-  if (mode === 'gene' && !(GE.polygons && GE.expression)) return;
-  GE.mode = mode === 'gene' ? 'gene' : 'cell-type';
+  if ((mode === 'gene' || mode === 'overlay') && !(GE.polygons && GE.expression)) return;
+  GE.mode = (mode === 'gene' || mode === 'overlay') ? mode : 'cell-type';
   updateGeneOverlayControls();
 
   if (GE.mode === 'cell-type') {
     setGeneStatus('Cell Type view: original CosMx visualization.');
+  } else if (GE.mode === 'overlay') {
+    setGeneStatus(`Overlay view: H&E + gene expression ${Math.round(GE.opacity*100)}%`);
+    if (!GE.overlayCanvas && S.osdCosMx) installGeneOverlayIntoOSD();
+    requestGeneOverlayRedraw();
   } else {
     setGeneStatus(
       `${(GE.polygons?.cells || []).length.toLocaleString()} unique cell polygons loaded · ` +
@@ -5065,7 +5363,7 @@ function mixRGB(a, b, t) {
   ];
 }
 
-function geneValueColor(v) {
+function geneValueColor(v, alpha = GE.opacity) {
   const BLUE = [33,102,172];
   const WHITE = [247,247,247];
   const RED = [178,24,43];
@@ -5083,18 +5381,18 @@ function geneValueColor(v) {
 
   // No bright polygon outline: this makes the overlay read as part of the tissue
   // rather than as a separate floating layer.
-  return `rgba(${c[0]},${c[1]},${c[2]},${Math.max(0, Math.min(1, GE.opacity))})`;
+  return `rgba(${c[0]},${c[1]},${c[2]},${Math.max(0, Math.min(1, alpha))})`;
 }
 
 function requestGeneOverlayRedraw() {
-  if (GE.mode !== 'gene') return;
+  if (GE.mode !== 'gene' && GE.mode !== 'overlay') return;
   refreshGeneStaticOverlay();
 }
 
 function drawGeneExpressionOverlay() {
   const canvas = GE.overlayCanvas;
   if (!canvas || canvas.style.visibility === 'hidden') return;
-  if (GE.mode !== 'gene' || !GE.expression || !GE.selectedGene) return;
+  if ((GE.mode !== 'gene' && GE.mode !== 'overlay') || !GE.expression || !GE.selectedGene) return;
   if (!GE.pathsByType) buildGeneOverlayPaths();
   if (!GE.pathsByType) return;
 
@@ -5148,9 +5446,34 @@ function toggleGeneDebug() {
 
 function setGeneOverlayOpacity(value) {
   GE.opacity = Math.max(0, Math.min(1, Number(value)/100));
+  const pct = Math.round(GE.opacity*100);
   const label = document.getElementById('geneOpacityVal');
-  if (label) label.textContent = Math.round(GE.opacity*100) + '%';
-  requestGeneOverlayRedraw();
+  const blendLabel = document.getElementById('geneBlendOpacityVal');
+  const blendSlider = document.getElementById('geneBlendOpacity');
+  const dbgSlider = document.getElementById('geneOpacity');
+  if (label) label.textContent = pct + '%';
+  if (blendLabel) blendLabel.textContent = pct + '%';
+  if (blendSlider && Number(blendSlider.value) !== pct) blendSlider.value = pct;
+  if (dbgSlider && Number(dbgSlider.value) !== pct) dbgSlider.value = pct;
+  _applyGeneCanvasOpacity();
+  if (GE.mode === 'overlay') setGeneStatus(`Overlay view: H&E + gene expression ${pct}%`);
+}
+
+function setCosMxOverlayOpacity(value) {
+  GE.baseOpacity = Math.max(0, Math.min(1, Number(value)/100));
+  const label = document.getElementById('cosmxBlendOpacityVal');
+  if (label) label.textContent = Math.round(GE.baseOpacity*100) + '%';
+  applyGeneExpressionBaseLayerMode();
+  if (GE.mode === 'overlay') {
+    setGeneStatus(
+      `Overlay view: CosMx ${Math.round(GE.baseOpacity*100)}% + gene ${Math.round(GE.opacity*100)}% · ` +
+      `${Object.keys(GE.expression?.genes || {}).length.toLocaleString()} genes`
+    );
+  }
+}
+
+function setGeneBlendOpacity(value) {
+  setGeneOverlayOpacity(value);
 }
 
 function setGeneDebugOption(name, checked) {
@@ -5170,7 +5493,7 @@ function _viewerClickToHePx(event) {
 }
 
 function onGeneDebugCanvasClick(event) {
-  if (!GE.debug || GE.mode !== 'gene' || !GE.polygons || !GE.centroids) return;
+  if (!GE.debug || (GE.mode !== 'gene' && GE.mode !== 'overlay') || !GE.polygons || !GE.centroids) return;
   if (S.rightBase !== 'cosmx') return;
 
   const p = _viewerClickToHePx(event);
